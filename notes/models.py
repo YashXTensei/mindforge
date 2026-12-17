@@ -43,12 +43,18 @@ class Note(ProcessingMixin, models.Model):
         super().__init__(*args, **kwargs)
         self._original_content = self.content if self.pk else None
         self._original_title = self.title if self.pk else None
+        self._original_category_id = self.category_id if self.pk else None
 
     def save(self, *args, **kwargs):
-        if self.pk and self.content != self._original_content:
-            self._content_changed = True
+        if self.pk:
+            self._content_changed = self.content != self._original_content
+            self._title_changed = self.title != self._original_title
+            self._category_changed = self.category_id != self._original_category_id
         else:
             self._content_changed = False
+            self._title_changed = False
+            self._category_changed = False
         super().save(*args, **kwargs)
         self._original_content = self.content
         self._original_title = self.title
+        self._original_category_id = self.category_id

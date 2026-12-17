@@ -20,6 +20,24 @@ logger = logging.getLogger(__name__)
 DOC_RATE = settings.RATE_LIMITS.get('DOCUMENT_PROCESS_RATE', '5/m')
 
 
+def build_embedding_inputs(chunks: list[dict], header: str, header_in_first_chunk: bool = False) -> list[str]:
+    """
+    Build texts to send to the embedding model so every chunk carries document/note
+    title/category context without duplicating headers inside stored chunk text.
+    """
+    texts = []
+    for chunk in chunks:
+        content = chunk['content']
+        if not header:
+            texts.append(content)
+        elif header_in_first_chunk and chunk.get('chunk_index', 0) == 0:
+            # First chunk already begins with the metadata header (notes)
+            texts.append(content)
+        else:
+            texts.append(f"{header}\n\n{content}")
+    return texts
+
+
 @shared_task(bind=True, max_retries=2, rate_limit=DOC_RATE)
 def process_document(self, document_id):
     """
@@ -27,13 +45,13 @@ def process_document(self, document_id):
     Extract text → Chunk → Embed → Save to DB.
     """
     from vault.models import Document
-    from .extraction import extract_text_from_file
+    from .extraction import extract_text_from_file, build_metadata_header
     from .chunking import chunk_text
     from .embeddings import generate_embeddings
     from .models import Chunk
 
     try:
-        doc = Document.objects.get(id=document_id)
+        doc = Document.objects.select_related('category').get(id=document_id)
         logger.info(f"Processing document: {doc.title} (ID: {doc.id})")
 
         # ── Step 1: Extract Text ──
@@ -114,8 +132,10 @@ def process_document(self, document_id):
         # ── Step 3: Generate Embeddings ──
         doc.update_status('embedding')
 
+        header = build_metadata_header(doc)
         chunk_texts = [c['content'] for c in chunks]
-        embeddings = generate_embeddings(chunk_texts)
+        embedding_inputs = build_embedding_inputs(chunks, header, header_in_first_chunk=False)
+        embeddings = generate_embeddings(embedding_inputs)
 
         # ── Step 4: Save Chunks to DB ──
 
@@ -216,13 +236,13 @@ def process_note(self, note_id):
     Extract text → Chunk → Embed → Save to DB.
     """
     from notes.models import Note
-    from .extraction import extract_text_from_note
+    from .extraction import extract_text_from_note, build_metadata_header
     from .chunking import chunk_text
     from .embeddings import generate_embeddings
     from .models import Chunk
 
     try:
-        note = Note.objects.get(id=note_id)
+        note = Note.objects.select_related('category').get(id=note_id)
         logger.info(f"Processing note: {note.title} (ID: {note.id})")
 
         # ── Step 1: Extract Text ──
@@ -255,8 +275,10 @@ def process_note(self, note_id):
         # ── Step 3: Generate Embeddings ──
         note.update_status('embedding')
 
+        header = build_metadata_header(note)
         chunk_texts = [c['content'] for c in chunks]
-        embeddings = generate_embeddings(chunk_texts)
+        embedding_inputs = build_embedding_inputs(chunks, header, header_in_first_chunk=True)
+        embeddings = generate_embeddings(embedding_inputs)
 
         # ── Step 4: Save Chunks to DB (Create New) ──
 

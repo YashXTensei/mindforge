@@ -168,11 +168,41 @@ def extract_text_from_file(file_path: str) -> list:
     return extractor.extract(file_path)
 
 
+def build_metadata_header(obj) -> str:
+    """
+    Build a concise metadata header (title, category, tags, description) so
+    embeddings and keyword search capture title and folder context on short items.
+    """
+    parts = []
+    title = (getattr(obj, 'title', '') or '').strip()
+    if title:
+        parts.append(f"Title: {title}")
+
+    category = getattr(obj, 'category', None)
+    category_name = (getattr(category, 'name', '') or '').strip() if category else ''
+    if category_name:
+        parts.append(f"Category: {category_name}")
+
+    if hasattr(obj, 'tags') and getattr(obj, 'pk', None):
+        tag_names = list(obj.tags.values_list('name', flat=True))
+        if tag_names:
+            parts.append(f"Tags: {', '.join(tag_names)}")
+
+    description = (getattr(obj, 'description', '') or '').strip()
+    if description:
+        parts.append(f"Description: {description}")
+
+    return "\n".join(parts)
+
+
 def extract_text_from_note(note) -> list:
-    """Note extraction remains simple markdown processing."""
-    text = note.content.strip()
-    if not text:
+    """Extract note text with title, category, and tag context included."""
+    body = (note.content or '').strip()
+    if not body:
         return []
+
+    header = build_metadata_header(note)
+    text = f"{header}\n\n{body}" if header else body
     return [{
         'page_num': 1,
         'text': text,

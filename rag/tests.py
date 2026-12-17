@@ -245,3 +245,124 @@ class TestThrottling:
         """Empty search query should return 400."""
         response = auth_client.get('/api/rag/search/?q=')
         assert response.status_code == 400
+
+
+# ──────────────────────────────────────────────
+# 6. Metadata Extraction & Hybrid Search Tests
+# ──────────────────────────────────────────────
+
+import math
+from types import SimpleNamespace
+from django.test import SimpleTestCase, TestCase
+
+
+class TestMetadataExtractionAndKeywords(SimpleTestCase):
+    """Unit tests (no DB required) for note metadata enrichment and Hinglish keyword extraction."""
+
+    def test_extract_text_from_note_includes_title_and_category(self):
+        from rag.extraction import extract_text_from_note
+
+        note = SimpleNamespace(
+            pk=None,
+            title='Sem End Breaks Work',
+            category=SimpleNamespace(name='Planner'),
+            content='1 : Internship\n2 : GSSOC',
+        )
+        pages = extract_text_from_note(note)
+        assert len(pages) == 1
+        assert 'Title: Sem End Breaks Work' in pages[0]['text']
+        assert 'Category: Planner' in pages[0]['text']
+        assert '1 : Internship' in pages[0]['text']
+
+    def test_extract_text_from_empty_note_returns_empty(self):
+        from rag.extraction import extract_text_from_note
+
+        note = SimpleNamespace(pk=None, title='Empty', category=None, content='   \n  ')
+        assert extract_text_from_note(note) == []
+
+    def test_build_embedding_inputs_avoids_duplicate_header_on_first_note_chunk(self):
+        from rag.tasks import build_embedding_inputs
+
+        chunks = [
+            {'chunk_index': 0, 'content': 'Title: Sem End\n\nchunk 0 body'},
+            {'chunk_index': 1, 'content': 'chunk 1 body'},
+        ]
+        note_inputs = build_embedding_inputs(chunks, 'Title: Sem End', header_in_first_chunk=True)
+        assert note_inputs[0] == 'Title: Sem End\n\nchunk 0 body'
+        assert note_inputs[1] == 'Title: Sem End\n\nchunk 1 body'
+
+        doc_inputs = build_embedding_inputs(chunks, 'Title: PDF Doc', header_in_first_chunk=False)
+        assert doc_inputs[0].startswith('Title: PDF Doc\n\n')
+        assert doc_inputs[1].startswith('Title: PDF Doc\n\n')
+
+    def test_hinglish_stopwords_filtered_cleanly(self):
+        from rag.search import _extract_keywords, _keyword_matches
+
+        keywords = _extract_keywords('Sem Ends me mujhe kya kya karna ha ?')
+        assert keywords == ['sem', 'ends']
+        assert _keyword_matches('sem', 'sem end breaks work', allow_substring=True) is True
+        assert _keyword_matches('ends', 'sem end breaks work', allow_substring=True) is True
+        # Short token must not match substring inside unrelated words
+        assert _keyword_matches('cf', 'csrf token test', allow_substring=True) is False
+
+
+class TestHybridSearchAndNoteReprocessing(TestCase):
+    """DB integration tests for hybrid retrieval and note edit auto-reprocessing."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='hybriduser', password='pass123')
+        self.ct = ContentType.objects.get_for_model(User)
+        self.chunk_vec = [1.0, 0.0] + [0.0] * 1022
+        Chunk.objects.create(
+            user=self.user,
+            content_type=self.ct,
+            object_id=397,
+            content='Title: Sem End Breaks Work\nCategory: Planner\n\n1 : Internship\n2 : GSSOC',
+            embedding=self.chunk_vec,
+            chunk_index=0,
+            source_title='Sem End Breaks Work',
+            metadata={'page_num': 1},
+        )
+
+    @patch('rag.search.generate_query_embedding')
+    def test_hybrid_search_recovers_hinglish_title_match_below_vector_threshold(self, mock_embed):
+        from rag.search import semantic_search
+
+        # Cosine similarity ~0.20 (< default 0.30 threshold)
+        mock_embed.return_value = [0.20, math.sqrt(1 - 0.20 ** 2)] + [0.0] * 1022
+
+        results = semantic_search('Sem Ends me mujhe kya kya karna ha ?', self.user)
+        assert len(results) == 1
+        assert results[0]['source_title'] == 'Sem End Breaks Work'
+
+    @patch('rag.search.generate_query_embedding')
+    def test_hybrid_search_rejects_weak_single_word_noise(self, mock_embed):
+        from rag.search import semantic_search
+
+        # Same low similarity 0.20, only 1 of 4 words ('work') matches
+        mock_embed.return_value = [0.20, math.sqrt(1 - 0.20 ** 2)] + [0.0] * 1022
+
+        results = semantic_search('Give me tips for work life balance', self.user)
+        assert results == []
+
+    @patch('rag.tasks.process_note.delay')
+    def test_editing_completed_note_content_triggers_reprocessing(self, mock_delay):
+        from notes.models import Note
+
+        with self.captureOnCommitCallbacks(execute=True):
+            note = Note.objects.create(
+                user=self.user,
+                title='Sem End Breaks Work',
+                content='1 : Internship',
+            )
+        Note.objects.filter(id=note.id).update(processing_status='completed')
+        note.refresh_from_db()
+        mock_delay.reset_mock()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            note.content = '1 : Internship\n2 : GSSOC'
+            note.save()
+
+        mock_delay.assert_called_once_with(note.id)
+        note.refresh_from_db()
+        assert note.processing_status == 'pending'
